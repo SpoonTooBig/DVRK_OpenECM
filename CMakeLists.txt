@@ -12,6 +12,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # REQUIRED means the build script will stop and throw an error if these aren't installed on Linux
 find_package(Vulkan REQUIRED)
 find_package(OpenCV REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(geometry_msgs REQUIRED)
 
 # 5. Tell CMake where to look for OpenXR headers and binaries
 # Since OpenXR was built from source, we create variables you can override from the terminal
@@ -34,5 +36,7 @@ target_link_libraries(openecm_xr PRIVATE
     ${Vulkan_LIBRARIES} 
     ${OpenCV_LIBS} 
     ${XR_LIBRARY}
+    rclcpp::rclcpp
+    geometry_msgs::geometry_msgs
     pthread # Standard Linux multi-threading library
 )

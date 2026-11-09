@@ -5,8 +5,12 @@
 #include <vector>
 #include <opencv2/opencv.hpp>
 
+#include "rclcpp/rclcpp.hpp"
+#include "geometry_msgs/msg/pose_stamped.hpp"
+
 #include "xr_engine.h"
 #include "xr_renderer.h"
+
 // Atomic flag to cleanly exit the main loop when pressing ESC or Ctrl+C
 std::atomic<bool> g_running{true};
 const int cap_dev = 1; //Capture number on your system
@@ -15,6 +19,14 @@ int main(int argc, char* argv[]) {
     // Bring in std and cv namespaces locally to keep the code incredibly clean
     using namespace std;
     using namespace cv;
+
+    // Initialize the ROS2 communications architecture
+    rclcpp::init(argc, argv);    
+    // Create the tracker node
+    auto rosNode = rclcpp::Node::make_shared("openxr_headset_tracker");    
+    // Create a publisher on the "headset/pose" topic with a queue depth of 10
+    auto headPosePublisher = rosNode->create_publisher<geometry_msgs::msg::PoseStamped>("headset/pose", 10);   
+    RCLCPP_INFO(rosNode->get_logger(), "ROS2 Node initialized. Publishing to 'headset/pose'...");
 
     cout << "========================================" << endl;
     cout << "Initializing DVRK_OpenECM Multi-Pipeline" << endl;
@@ -94,6 +106,12 @@ int main(int argc, char* argv[]) {
     spaceCreateInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
     spaceCreateInfo.poseInReferenceSpace = {{0,0,0,1}, {0,0,0}}; // Positioned center-front
     xrCreateReferenceSpace(xrSession, &spaceCreateInfo, &viewSpace);
+    
+    XrSpace trackingSpace = XR_NULL_HANDLE;
+    spaceCreateInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL; // Anchored to room calibration origin
+    spaceCreateInfo.poseInReferenceSpace.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+    spaceCreateInfo.poseInReferenceSpace.position = {0.0f, 0.0f, 0.0f};
+    xrCreateReferenceSpace(xrSession, &spaceCreateInfo, &trackingSpace);
 
     cout << "[SUCCESS] VR Streaming Active! Put on your headset." << endl;
     
@@ -108,10 +126,51 @@ int main(int argc, char* argv[]) {
             continue; 
         }
 
-
         XrFrameState frameState{XR_TYPE_FRAME_STATE};
         XrResult res = xrWaitFrame(xrSession, nullptr, &frameState);        
         xrBeginFrame(xrSession, nullptr);
+
+        uint32_t viewCountOutput = 0;
+        XrViewState viewState{XR_TYPE_VIEW_STATE};
+        std::vector<XrView> views(2, {XR_TYPE_VIEW});
+
+        XrViewLocateInfo locateInfo{XR_TYPE_VIEW_LOCATE_INFO};
+        locateInfo.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+        locateInfo.displayTime = frameState.predictedDisplayTime; // Sync data to the exact frame timing
+        locateInfo.space = trackingSpace; // Queries position relative to your world starting/calibration origin
+
+        XrResult viewResult = xrLocateViews(xrSession, &locateInfo, &viewState, (uint32_t)views.size(), &viewCountOutput, views.data());
+
+        if (XR_SUCCEEDED(viewResult) && (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT)) {
+            // Both eyes share a close position, typically you average them or take the Left Eye (index 0) for the head tracking anchor
+            XrPosef headPose = views[0].pose;
+
+            // Verify the ROS2 architecture is running before publishing
+            if (rclcpp::ok() && headPosePublisher != nullptr) {
+                auto message = geometry_msgs::msg::PoseStamped();
+
+                // 1. Populate the Message Header metadata
+                message.header.stamp = rosNode->now();      // Current system time
+                message.header.frame_id = "camera_init";    // Reference tracking frame name
+
+                // 2. Map OpenXR 3D Positions (Meters)
+                message.pose.position.x = headPose.position.x;
+                message.pose.position.y = headPose.position.y;
+                message.pose.position.z = headPose.position.z;
+
+                // 3. Map OpenXR Quaternions (X, Y, Z, W)
+                message.pose.orientation.x = headPose.orientation.x;
+                message.pose.orientation.y = headPose.orientation.y;
+                message.pose.orientation.z = headPose.orientation.z;
+                message.pose.orientation.w = headPose.orientation.w;
+
+                // 4. Fire the message into the ROS2 topology graph
+                headPosePublisher->publish(message);
+                
+                // Allow ROS2 executor to process its message queues cleanly
+                rclcpp::spin_some(rosNode);
+            }
+        }
 
         // B. Capture camera frame from hardware
         cap >> rawFrame;
@@ -249,6 +308,11 @@ int main(int argc, char* argv[]) {
         cout << "Destroying OpenXR Instance..." << endl;
         xrDestroyInstance(xrInstance);
     }
+
+    RCLCPP_INFO(rosNode->get_logger(), "Shutting down ROS2 Node...");
+    headPosePublisher.reset();
+    rosNode.reset();
+    rclcpp::shutdown();
 
     cout << "Shutdown complete." << endl;
     return 0;
