@@ -13,7 +13,7 @@
 
 // Atomic flag to cleanly exit the main loop when pressing ESC or Ctrl+C
 std::atomic<bool> g_running{true};
-const int cap_dev = 1; //Capture number on your system
+const int cap_dev = 0; //Capture number on your system
 
 int main(int argc, char* argv[]) {
     // Bring in std and cv namespaces locally to keep the code incredibly clean
@@ -24,9 +24,9 @@ int main(int argc, char* argv[]) {
     rclcpp::init(argc, argv);    
     // Create the tracker node
     auto rosNode = rclcpp::Node::make_shared("openxr_headset_tracker");    
-    // Create a publisher on the "headset/pose" topic with a queue depth of 10
-    auto headPosePublisher = rosNode->create_publisher<geometry_msgs::msg::PoseStamped>("headset/pose", 10);   
-    RCLCPP_INFO(rosNode->get_logger(), "ROS2 Node initialized. Publishing to 'headset/pose'...");
+    // Create a publisher on the "headset_pose" topic with a queue depth of 10
+    auto headPosePublisher = rosNode->create_publisher<geometry_msgs::msg::PoseStamped>("headset_pose", 10);   
+    RCLCPP_INFO(rosNode->get_logger(), "ROS2 Node initialized. Publishing to 'headset_pose'...");
 
     cout << "========================================" << endl;
     cout << "Initializing DVRK_OpenECM Multi-Pipeline" << endl;
