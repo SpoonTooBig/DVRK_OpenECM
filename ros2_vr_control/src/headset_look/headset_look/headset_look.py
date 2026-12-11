@@ -1,9 +1,11 @@
 import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import PoseStamped
+from sensor_msgs.msg import JointState
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from scipy.spatial.transform import Rotation as R
 from sensor_msgs.msg import JointState
+import numpy as np
 import termios
 import threading
 import sys 
@@ -19,6 +21,9 @@ class HeadsetLook(Node):
         
         # When clutch is true the headset will not move the headset
         self.clutch = False
+        
+        # Variable to scale speed based on zoom
+        self.k = 1
         
         self.settings = termios.tcgetattr(sys.stdin)
         self.key_thread = threading.Thread(target=self._keyboard_loop, daemon=True)
@@ -37,6 +42,12 @@ class HeadsetLook(Node):
             qos_profile
         )
         
+        self.ecm_js_sub = self.create_subscription(
+            JointState,
+            '/ECM/measured_js',
+            self.zoom_callback,
+            qos_profile
+        )
         self.move_publisher = self.create_publisher(JointState, '/ECM/move_jr', qos_profile)
 
     def pose_callback(self, msg):        
@@ -57,11 +68,14 @@ class HeadsetLook(Node):
         msg.header.frame_id = ''
 
         #print(f"rpy_diff: [{', '.join(f'{(v + 0.0):7.3f}' for v in rpy_diff)}]")
-        new_js.position = [-rpy_diff[1], rpy_diff[0], 0, 0]
+        new_js.position = [-rpy_diff[1]*self.k, rpy_diff[0]*self.k, 0, 0]
         
         self.move_publisher.publish(new_js)
         
-
+    def zoom_callback(self, msg):
+        measured_zoom = msg.position[2]
+        self.k = np.clip(measured_zoom/.240, 0.5, 1.0) # Reduce speed when zoomed out further, clip at a non zero minimum value
+        
     def _keyboard_loop(self):
         try:
             while rclpy.ok():
