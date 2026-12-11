@@ -13,7 +13,8 @@
 
 // Atomic flag to cleanly exit the main loop when pressing ESC or Ctrl+C
 std::atomic<bool> g_running{true};
-const int cap_dev = 0; //Capture number on your system
+const int cap_dev_left  = 0;
+const int cap_dev_right = 2;
 
 int main(int argc, char* argv[]) {
     // Bring in std and cv namespaces locally to keep the code incredibly clean
@@ -54,51 +55,60 @@ int main(int argc, char* argv[]) {
     }
 
     // 4. Open the video capture device (/dev/video2)
-    VideoCapture cap(cap_dev);
-    if (!cap.isOpened()) {
-        cerr << "[ERROR] Could not open camera device" << endl;
-        cerr << "Ensure your webcam is connected or check 'ls /dev/video*'" << endl;
-        // Clean up what we have initialized so far before exiting
+    // 4. Open both cameras explicitly using the Linux V4L2 backend (avoids GStreamer bug)
+    VideoCapture capLeft(cap_dev_left, cv::CAP_V4L2);
+    VideoCapture capRight(cap_dev_right, cv::CAP_V4L2);
+
+    if (!capLeft.isOpened() || !capRight.isOpened()) {
+        cerr << "[ERROR] Could not open one or both camera devices" << endl;
         if (vulkanCtx.device != VK_NULL_HANDLE) vkDestroyDevice(vulkanCtx.device, nullptr);
         if (vulkanCtx.instance != VK_NULL_HANDLE) vkDestroyInstance(vulkanCtx.instance, nullptr);
         if (xrInstance != XR_NULL_HANDLE) xrDestroyInstance(xrInstance);
         return -1;
     }
 
-    // 5. Configure standard streaming parameters
-    cap.set(CAP_PROP_FRAME_WIDTH, 848);
-    cap.set(CAP_PROP_FRAME_HEIGHT, 480);
-    cap.set(CAP_PROP_FPS, 30);
+    // Force MJPG compression BEFORE setting resolution so USB bandwidth doesn't saturate
+    int fourcc = VideoWriter::fourcc('M', 'J', 'P', 'G');
+    capLeft.set(CAP_PROP_FOURCC, fourcc);
+    capLeft.set(CAP_PROP_FRAME_WIDTH, 640);   // Standard UVC width (try 848 if your cam supports it)
+    capLeft.set(CAP_PROP_FRAME_HEIGHT, 480);
+    capLeft.set(CAP_PROP_FPS, 30);
 
-    double actual_width  = cap.get(CAP_PROP_FRAME_WIDTH);
-    double actual_height = cap.get(CAP_PROP_FRAME_HEIGHT);
-    double actual_fps    = cap.get(CAP_PROP_FPS);
+    capRight.set(CAP_PROP_FOURCC, fourcc);
+    capRight.set(CAP_PROP_FRAME_WIDTH, 640);
+    capRight.set(CAP_PROP_FRAME_HEIGHT, 480);
+    capRight.set(CAP_PROP_FPS, 30);
 
-    cout << "[SUCCESS] Camera initialized successfully!" << endl;
-    cout << "Stream Format: " << actual_width << "x" << actual_height 
-         << " @ " << actual_fps << " FPS" << endl;
+    double actual_width  = capLeft.get(CAP_PROP_FRAME_WIDTH);
+    double actual_height = capLeft.get(CAP_PROP_FRAME_HEIGHT);
+    double actual_fps    = capLeft.get(CAP_PROP_FPS);
 
-    // 6. Initialize OpenXR Session and create Swapchains using actual camera frame size
+    // Safety check so OpenXR never crashes if a camera fails to negotiate a format
+    if (actual_width <= 0 || actual_height <= 0) {
+        cerr << "[FATAL] Camera returned invalid dimensions (" << actual_width << "x" << actual_height << ")" << endl;
+        capLeft.release();
+        capRight.release();
+        return -1;
+    }
+
+    uint32_t sbs_width = static_cast<uint32_t>(actual_width * 2);
+
     if (!EcmXr::CreateSessionAndSwapchain(xrInstance, xrSystemId, vulkanCtx, 
-                                          static_cast<uint32_t>(actual_width), 
+                                          sbs_width, 
                                           static_cast<uint32_t>(actual_height), 
                                           xrSession, xrSwapchain, swapchainBuffers)) {
         cerr << "[FATAL] Failed to establish OpenXR session pipelines." << endl;
-        cap.release();
+        capLeft.release();
+        capRight.release();
         if (vulkanCtx.device != VK_NULL_HANDLE) vkDestroyDevice(vulkanCtx.device, nullptr);
         if (vulkanCtx.instance != VK_NULL_HANDLE) vkDestroyInstance(vulkanCtx.instance, nullptr);
         if (xrInstance != XR_NULL_HANDLE) xrDestroyInstance(xrInstance);
         return -1;
     }
 
-    cout << "Press 'ESC' in the preview window to exit." << endl;
-
-    // Mats to hold the raw frame and our formatted OpenXR copy
-    Mat rawFrame;
+    Mat rawLeft, rawRight, rawFrame;
     Mat rgbaFrame;
-
-     // 5. Instantiate our memory copy renderer
-    EcmXr::XrRenderer renderer(vulkanCtx, actual_width, actual_height);
+    EcmXr::XrRenderer renderer(vulkanCtx, sbs_width, actual_height);
 
     // Create a generic space context so OpenXR knows how to track position reference frames
     XrSpace viewSpace = XR_NULL_HANDLE;
@@ -172,9 +182,13 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // B. Capture camera frame from hardware
-        cap >> rawFrame;
-        if (rawFrame.empty()) {
+        // B. Capture both cameras simultaneously and stitch Side-by-Side
+        capLeft.grab();
+        capRight.grab();
+        capLeft.retrieve(rawLeft);
+        capRight.retrieve(rawRight);
+
+        if (rawLeft.empty() || rawRight.empty()) {
             XrFrameEndInfo emptyEndInfo{XR_TYPE_FRAME_END_INFO};
             emptyEndInfo.displayTime = frameState.predictedDisplayTime;
             emptyEndInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -183,6 +197,7 @@ int main(int argc, char* argv[]) {
             xrEndFrame(xrSession, &emptyEndInfo);
             continue;
         }
+        hconcat(rawLeft, rawRight, rawFrame);
 
         // Convert camera layout format from OpenCV (BGR) to OpenXR (RGBA)
         cvtColor(rawFrame, rgbaFrame, COLOR_BGR2RGBA);
@@ -247,6 +262,7 @@ int main(int argc, char* argv[]) {
         
         // Clone the base setup to the right eye
         rightLayer = leftLayer;
+        rightLayer.subImage.imageRect.offset = {static_cast<int32_t>(actual_width), 0};
 
         // --- INDIVIDUAL COMPOSITOR EYE ROUTING ---
         leftLayer.eyeVisibility = XR_EYE_VISIBILITY_LEFT;
@@ -281,7 +297,8 @@ int main(int argc, char* argv[]) {
 
     // 8. Cleanup resources in the strict reverse order of allocation
     cout << "Stopping camera stream and cleaning up..." << endl;
-    cap.release();
+    capLeft.release();
+    capRight.release();
     destroyAllWindows();
     
     if (xrSwapchain != XR_NULL_HANDLE) {
