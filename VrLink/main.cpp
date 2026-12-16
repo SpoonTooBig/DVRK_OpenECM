@@ -7,14 +7,16 @@
 
 #include "rclcpp/rclcpp.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
+#include "sensor_msgs/msg/camera_info.hpp"
 
 #include "xr_engine.h"
 #include "xr_renderer.h"
+#include "stereo_rectifier.h"
 
 // Atomic flag to cleanly exit the main loop when pressing ESC or Ctrl+C
 std::atomic<bool> g_running{true};
-const int cap_dev_left  = 0;
-const int cap_dev_right = 2;
+const int cap_dev_left  = 3;
+const int cap_dev_right = 1;
 
 int main(int argc, char* argv[]) {
     // Bring in std and cv namespaces locally to keep the code incredibly clean
@@ -32,6 +34,23 @@ int main(int argc, char* argv[]) {
     cout << "========================================" << endl;
     cout << "Initializing DVRK_OpenECM Multi-Pipeline" << endl;
     cout << "========================================" << endl;
+
+    StereoRectifier rectifier;
+
+    auto camInfoSub = rosNode->create_subscription<sensor_msgs::msg::CameraInfo>(
+        "/autocamera/cam_info",
+        rclcpp::SensorDataQoS(),
+        [&rectifier](const sensor_msgs::msg::CameraInfo::SharedPtr msg) {
+            rectifier.updateFromMsg(msg);
+        }
+    );
+
+    cout << "[INFO] Waiting for left and right CameraInfo on /autocamera/cam_info..." << endl;
+    while (rclcpp::ok() && g_running && !rectifier.mapsReady) {
+        rclcpp::spin_some(rosNode);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    camInfoSub.reset();
 
     // 1. Declare all OpenXR, Vulkan, and Swapchain state variables
     XrInstance xrInstance = XR_NULL_HANDLE;
@@ -73,11 +92,15 @@ int main(int argc, char* argv[]) {
     capLeft.set(CAP_PROP_FRAME_WIDTH, 640);   // Standard UVC width (try 848 if your cam supports it)
     capLeft.set(CAP_PROP_FRAME_HEIGHT, 480);
     capLeft.set(CAP_PROP_FPS, 30);
+    capLeft.set(CAP_PROP_AUTO_EXPOSURE, 1);
+    capLeft.set(CAP_PROP_EXPOSURE, 300);
 
     capRight.set(CAP_PROP_FOURCC, fourcc);
     capRight.set(CAP_PROP_FRAME_WIDTH, 640);
     capRight.set(CAP_PROP_FRAME_HEIGHT, 480);
     capRight.set(CAP_PROP_FPS, 30);
+    capRight.set(CAP_PROP_AUTO_EXPOSURE, 1);
+    capRight.set(CAP_PROP_EXPOSURE, 300);
 
     double actual_width  = capLeft.get(CAP_PROP_FRAME_WIDTH);
     double actual_height = capLeft.get(CAP_PROP_FRAME_HEIGHT);
@@ -126,6 +149,8 @@ int main(int argc, char* argv[]) {
     cout << "[SUCCESS] VR Streaming Active! Put on your headset." << endl;
     
     bool sessionRunning = false;
+
+    float ipdConvergenceOffset = 0.032f; // Starts at 32mm (half of average 64mm human IPD)
 
     // 6. Direct Frame Streaming Loop
     while (g_running) {
@@ -197,7 +222,11 @@ int main(int argc, char* argv[]) {
             xrEndFrame(xrSession, &emptyEndInfo);
             continue;
         }
-        hconcat(rawLeft, rawRight, rawFrame);
+
+        Mat rectLeft, rectRight;
+        remap(rawLeft, rectLeft, rectifier.map1_left, rectifier.map2_left, INTER_LINEAR);
+        remap(rawRight, rectRight, rectifier.map1_right, rectifier.map2_right, INTER_LINEAR);
+        hconcat(rectLeft, rectRight, rawFrame);
 
         // Convert camera layout format from OpenCV (BGR) to OpenXR (RGBA)
         cvtColor(rawFrame, rgbaFrame, COLOR_BGR2RGBA);
@@ -252,16 +281,14 @@ int main(int argc, char* argv[]) {
         leftLayer.subImage.imageRect.offset = {0, 0};
         leftLayer.subImage.imageRect.extent = {static_cast<int32_t>(actual_width), static_cast<int32_t>(actual_height)};
         
-        // Virtual screen dimensions (1.6 meters wide by 1.2 meters high)
-        leftLayer.size = {1.6f, 1.2f}; 
+        // Scaled from {1.6, 1.2} at -0.75m to keep the exact same FOV at -2.0m
+        leftLayer.size = {4.26f, 3.2f}; 
         leftLayer.pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+        leftLayer.pose.position  = {-ipdConvergenceOffset, 0.0f, -2.0f}; 
 
-        // HEAD-LOCKED FIX 2: Set the position to dead-center.
-        // Because we are in viewSpace, {0, 0, -1.5} keeps it locked exactly 1.5 meters out from the operator's nose
-        leftLayer.pose.position  = {0.0f, 0.0f, -0.75f}; 
-        
-        // Clone the base setup to the right eye
+        // Clone to right eye and mirror the horizontal offset
         rightLayer = leftLayer;
+        rightLayer.pose.position = {+ipdConvergenceOffset, 0.0f, -2.0f};
         rightLayer.subImage.imageRect.offset = {static_cast<int32_t>(actual_width), 0};
 
         // --- INDIVIDUAL COMPOSITOR EYE ROUTING ---
@@ -292,7 +319,17 @@ int main(int argc, char* argv[]) {
         // Keep local desktop review mirror window active
         imshow("DVRK OpenECM - Local Preview", rawFrame);
         int key = waitKey(1);
-        if (key == 27) g_running = false; // Escape key terminates loop cleanly
+        if (key == 27) g_running = false; // ESC to quit
+        // BLOCK FOR TUNING REMOVE WHEN
+        else if (key == '=' || key == '+') {
+            ipdConvergenceOffset += 0.02f; // Shift images outward (+2mm)
+            cout << "Convergence Offset: " << ipdConvergenceOffset << "m" << endl;
+        } else if (key == '-') {
+            ipdConvergenceOffset -= 0.02f; // Shift images inward (-2mm)
+            cout << "Convergence Offset: " << ipdConvergenceOffset << "m" << endl;
+        }
+
+        
     }
 
     // 8. Cleanup resources in the strict reverse order of allocation

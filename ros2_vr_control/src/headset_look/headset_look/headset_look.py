@@ -68,7 +68,7 @@ class HeadsetLook(Node):
         msg.header.frame_id = ''
 
         #print(f"rpy_diff: [{', '.join(f'{(v + 0.0):7.3f}' for v in rpy_diff)}]")
-        new_js.position = [-rpy_diff[1]*self.k, rpy_diff[0]*self.k, 0, 0]
+        new_js.position = [rpy_diff[1]*self.k, rpy_diff[0]*self.k, 0, 0]
         
         self.move_publisher.publish(new_js)
         
