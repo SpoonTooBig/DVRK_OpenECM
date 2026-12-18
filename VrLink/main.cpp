@@ -17,6 +17,8 @@
 std::atomic<bool> g_running{true};
 const int cap_dev_left  = 3;
 const int cap_dev_right = 1;
+const int cam_resolution_width = 1280;
+const int cam_resolution_height = 720;
 
 int main(int argc, char* argv[]) {
     // Bring in std and cv namespaces locally to keep the code incredibly clean
@@ -89,15 +91,15 @@ int main(int argc, char* argv[]) {
     // Force MJPG compression BEFORE setting resolution so USB bandwidth doesn't saturate
     int fourcc = VideoWriter::fourcc('M', 'J', 'P', 'G');
     capLeft.set(CAP_PROP_FOURCC, fourcc);
-    capLeft.set(CAP_PROP_FRAME_WIDTH, 640);   // Standard UVC width (try 848 if your cam supports it)
-    capLeft.set(CAP_PROP_FRAME_HEIGHT, 480);
+    capLeft.set(CAP_PROP_FRAME_WIDTH, cam_resolution_width);   // Standard UVC width (try 848 if your cam supports it)
+    capLeft.set(CAP_PROP_FRAME_HEIGHT, cam_resolution_height);
     capLeft.set(CAP_PROP_FPS, 30);
     capLeft.set(CAP_PROP_AUTO_EXPOSURE, 1);
     capLeft.set(CAP_PROP_EXPOSURE, 300);
 
     capRight.set(CAP_PROP_FOURCC, fourcc);
-    capRight.set(CAP_PROP_FRAME_WIDTH, 640);
-    capRight.set(CAP_PROP_FRAME_HEIGHT, 480);
+    capRight.set(CAP_PROP_FRAME_WIDTH, cam_resolution_width);
+    capRight.set(CAP_PROP_FRAME_HEIGHT, cam_resolution_height);
     capRight.set(CAP_PROP_FPS, 30);
     capRight.set(CAP_PROP_AUTO_EXPOSURE, 1);
     capRight.set(CAP_PROP_EXPOSURE, 300);
